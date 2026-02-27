@@ -1,28 +1,107 @@
 #Requires -Version 7.0
-#Requires -Modules Microsoft.Graph.Authentication, Microsoft.Graph.Identity.DirectoryManagement, Microsoft.Graph.Users, Microsoft.Graph.Groups
 
 <#
 .SYNOPSIS
     Generates an HTML overview report of a Microsoft 365 tenant.
 .DESCRIPTION
     Collects tenant info, domains, licenses, users, admin roles, groups,
-    and Conditional Access policies and outputs a styled HTML report.
-    Requires an active Connect-MgGraph session before running.
-.PARAMETER OutputPath
-    Path where the HTML report will be saved. Defaults to C:\Reports\.
+    Conditional Access policies, Exchange Online services, and service health.
+    Will prompt to connect to Microsoft Graph and Exchange Online if not already connected.
+.PARAMETER TenantId
+    Tenant ID or primary domain (e.g. "contoso.com"). Used when connecting to Graph.
+.PARAMETER AdminUPN
+    Admin UPN for Exchange Online connection (e.g. "admin@contoso.com").
 .PARAMETER TenantName
-    Optional friendly name for the report title (e.g. "Galdax").
+    Friendly name used in the report title (e.g. "Galdax").
+.PARAMETER OutputPath
+    Folder where the HTML report is saved. Defaults to C:\Reports\.
+.PARAMETER SkipExchangeOnline
+    Skip Exchange Online data collection entirely.
 .EXAMPLE
-    .\Get-TenantOverview.ps1 -TenantName "Galdax"
+    .\Get-TenantOverview.ps1 -TenantId "galdax.se" -AdminUPN "adm.chrroses@galdax.se" -TenantName "Galdax"
 .EXAMPLE
-    .\Get-TenantOverview.ps1 -TenantName "Galdax" -OutputPath "C:\Reports\Galdax\"
+    .\Get-TenantOverview.ps1 -TenantName "Galdax" -SkipExchangeOnline
 #>
 
 [CmdletBinding()]
 param(
-    [string]$OutputPath = "C:\Reports",
-    [string]$TenantName = "M365 Tenant"
+    [string]$TenantId,
+    [string]$AdminUPN,
+    [string]$TenantName   = "M365 Tenant",
+    [string]$OutputPath   = "C:\Reports",
+    [switch]$SkipExchangeOnline
 )
+
+# ── REQUIRED MODULES ─────────────────────────────────────────────────────────
+$requiredModules = @(
+    "Microsoft.Graph.Authentication",
+    "Microsoft.Graph.Identity.DirectoryManagement",
+    "Microsoft.Graph.Users",
+    "Microsoft.Graph.Groups",
+    "Microsoft.Graph.Identity.SignIns",
+    "Microsoft.Graph.ServiceAnnouncements",
+    "ExchangeOnlineManagement"
+)
+
+Write-Host "`n[INFO] Checking required modules..." -ForegroundColor Cyan
+foreach ($mod in $requiredModules) {
+    if (-not (Get-Module -ListAvailable -Name $mod)) {
+        $install = Read-Host "  Module '$mod' not found. Install now? (Y/N)"
+        if ($install -match "^[Yy]$") {
+            Install-Module $mod -Scope CurrentUser -Force -ErrorAction Stop
+            Write-Host "  Installed $mod" -ForegroundColor Green
+        } else {
+            Write-Warning "  Skipping $mod — some report sections may be unavailable."
+        }
+    }
+    Import-Module $mod -ErrorAction SilentlyContinue
+}
+
+# ── GRAPH CONNECTION ──────────────────────────────────────────────────────────
+$requiredScopes = @(
+    "User.Read.All",
+    "Directory.Read.All",
+    "Policy.Read.All",
+    "ServiceHealth.Read.All"
+)
+
+$graphContext = Get-MgContext
+if (-not $graphContext) {
+    Write-Host "`n[INFO] Not connected to Microsoft Graph." -ForegroundColor Yellow
+    $connect = Read-Host "  Connect now? (Y/N)"
+    if ($connect -match "^[Yy]$") {
+        if (-not $TenantId) { $TenantId = Read-Host "  Enter Tenant ID or domain (e.g. contoso.com)" }
+        Connect-MgGraph -Scopes $requiredScopes -TenantId $TenantId -ErrorAction Stop
+        Write-Host "  Connected to Microsoft Graph." -ForegroundColor Green
+    } else {
+        throw "Microsoft Graph connection is required. Exiting."
+    }
+} else {
+    Write-Host "[INFO] Already connected to Microsoft Graph as $($graphContext.Account)" -ForegroundColor Green
+}
+
+# ── EXCHANGE ONLINE CONNECTION ────────────────────────────────────────────────
+if (-not $SkipExchangeOnline) {
+    $exoConnected = $false
+    try {
+        $null = Get-EXOMailbox -ResultSize 1 -ErrorAction Stop
+        $exoConnected = $true
+        Write-Host "[INFO] Already connected to Exchange Online." -ForegroundColor Green
+    } catch {
+        Write-Host "`n[INFO] Not connected to Exchange Online." -ForegroundColor Yellow
+        $connect = Read-Host "  Connect now? (Y/N)"
+        if ($connect -match "^[Yy]$") {
+            if (-not $AdminUPN) { $AdminUPN = Read-Host "  Enter admin UPN (e.g. admin@contoso.com)" }
+            Connect-ExchangeOnline -UserPrincipalName $AdminUPN -ShowBanner:$false -ErrorAction Stop
+            Write-Host "  Connected to Exchange Online." -ForegroundColor Green
+            $exoConnected = $true
+        } else {
+            Write-Warning "  Skipping Exchange Online — EXO section will be empty in the report."
+        }
+    }
+}
+
+Write-Host ""
 
 # ── HELPER: HTML TABLE BUILDER ──────────────────────────────────────────────
 function ConvertTo-HtmlTable {
@@ -165,6 +244,52 @@ try {
     $caError = "Could not retrieve Conditional Access policies. Reconnect with 'Policy.Read.All' scope."
 }
 
+# Exchange Online — M365 Services
+Write-Host "[INFO] Collecting Exchange Online data..." -ForegroundColor Cyan
+$exoError = $null
+$exoSharedMailboxes = $null
+$exoDistGroups = $null
+$exoInbound = $null
+$exoOutbound = $null
+$exoTransportRules = $null
+try {
+    # Test if EXO session is active
+    $null = Get-EXOMailbox -ResultSize 1 -ErrorAction Stop
+
+    $exoSharedMailboxes = Get-EXOMailbox -RecipientTypeDetails SharedMailbox -ResultSize Unlimited -ErrorAction Stop |
+        Select-Object DisplayName, PrimarySmtpAddress,
+            @{N="HiddenFromGAL"; E={ $_.HiddenFromAddressListsEnabled }}
+
+    $exoDistGroups = Get-DistributionGroup -ResultSize Unlimited -ErrorAction Stop |
+        Select-Object DisplayName, PrimarySmtpAddress, GroupType
+
+    $exoInbound = Get-InboundConnector -ErrorAction Stop |
+        Select-Object Name, Enabled, ConnectorType,
+            @{N="SenderDomains"; E={ $_.SenderDomains -join ", " }}
+
+    $exoOutbound = Get-OutboundConnector -ErrorAction Stop |
+        Select-Object Name, Enabled, ConnectorType,
+            @{N="RecipientDomains"; E={ $_.RecipientDomains -join ", " }}
+
+    $exoTransportRules = Get-TransportRule -ErrorAction Stop |
+        Select-Object Name, State, Priority
+} catch {
+    $exoError = "Exchange Online data not available. Connect first: Connect-ExchangeOnline -UserPrincipalName admin@$($org.VerifiedDomains | Where-Object IsDefault | Select-Object -ExpandProperty Name)"
+}
+
+# Monitoring & Notifications
+Write-Host "[INFO] Collecting notification settings..." -ForegroundColor Cyan
+$techNotificationMails = $org.TechnicalNotificationMails
+
+$serviceHealth = $null
+$serviceHealthError = $null
+try {
+    $serviceHealth = Get-MgServiceAnnouncementHealthOverview -ErrorAction Stop |
+        Select-Object Service, Status | Sort-Object Service
+} catch {
+    $serviceHealthError = "Requires 'ServiceHealth.Read.All' scope — reconnect to include it."
+}
+
 # Pre-compute conditional content (if/else can't be used inside here-string subexpressions)
 $roleContent = if ($roleRows.Count -gt 0) { $roleRows | ConvertTo-HtmlTable } else { "<p class='empty'>No role assignments found.</p>" }
 
@@ -204,6 +329,49 @@ $caContent = if ($caError) {
 } else {
     $caTable | ConvertTo-HtmlTable
 }
+
+# EXO section content
+$exoContent = if ($exoError) {
+    "<p class='warning'>&#9888; $exoError</p>"
+} else {
+    $smCount  = if ($exoSharedMailboxes) { $exoSharedMailboxes.Count } else { 0 }
+    $dgCount  = if ($exoDistGroups)      { $exoDistGroups.Count }      else { 0 }
+    $ibCount  = if ($exoInbound)         { $exoInbound.Count }         else { 0 }
+    $obCount  = if ($exoOutbound)        { $exoOutbound.Count }        else { 0 }
+    $trCount  = if ($exoTransportRules)  { $exoTransportRules.Count }  else { 0 }
+
+    $exoCards = "<div class='stat-grid'>" +
+        (New-StatCard -Label "Shared Mailboxes"      -Value $smCount -Color "#0078d4") +
+        (New-StatCard -Label "Distribution Groups"   -Value $dgCount -Color "#107c10") +
+        (New-StatCard -Label "Inbound Connectors"    -Value $ibCount -Color "#8764b8") +
+        (New-StatCard -Label "Outbound Connectors"   -Value $obCount -Color "#8764b8") +
+        (New-StatCard -Label "Transport Rules"       -Value $trCount -Color "#d83b01") +
+        "</div>"
+
+    $smHtml  = "<h3>Shared Mailboxes</h3>"  + ($exoSharedMailboxes | ConvertTo-HtmlTable)
+    $dgHtml  = "<h3>Distribution Groups</h3>" + ($exoDistGroups | ConvertTo-HtmlTable)
+    $ibHtml  = "<h3>Inbound Connectors</h3>"  + ($exoInbound | ConvertTo-HtmlTable)
+    $obHtml  = "<h3>Outbound Connectors</h3>" + ($exoOutbound | ConvertTo-HtmlTable)
+    $trHtml  = "<h3>Transport Rules</h3>"     + ($exoTransportRules | ConvertTo-HtmlTable)
+
+    $exoCards + $smHtml + $dgHtml + $ibHtml + $obHtml + $trHtml
+}
+
+# Monitoring section content
+$techMailsHtml = if ($techNotificationMails) {
+    $techNotificationMails | ForEach-Object { "<li>$_</li>" } | Out-String
+    "<ul style='padding-left:20px;line-height:2'>$($techNotificationMails | ForEach-Object { "<li>$_</li>" })</ul>"
+} else {
+    "<p class='empty'>No technical notification emails configured.</p>"
+}
+
+$serviceHealthHtml = if ($serviceHealthError) {
+    "<p class='warning'>&#9888; $serviceHealthError</p>"
+} else {
+    $serviceHealth | ConvertTo-HtmlTable
+}
+
+$monitoringContent = "<h3>Technical Notification Emails</h3>$techMailsHtml<h3 style='margin-top:20px'>Service Health</h3>$serviceHealthHtml"
 
 $html = @"
 <!DOCTYPE html>
@@ -247,6 +415,7 @@ $html = @"
         tr:hover td { background: #f3f2f1; }
         tr:last-child td { border-bottom: none; }
 
+        .section h3 { font-size: 13px; font-weight: 600; color: #323130; margin: 20px 0 10px; }
         .empty { color: #605e5c; font-style: italic; padding: 12px 0; }
         .warning { background: #fff4ce; border-left: 4px solid #ffb900; padding: 12px 16px;
                    border-radius: 0 4px 4px 0; color: #323130; }
@@ -274,6 +443,10 @@ $(New-Section -Title "Admin Role Assignments" -Icon "&#128272;" -Content $roleCo
 $(New-Section -Title "Groups" -Icon "&#128101;" -Content ($groupCards + ($groupTable | ConvertTo-HtmlTable)))
 
 $(New-Section -Title "Conditional Access Policies" -Icon "&#128274;" -Content $caContent)
+
+$(New-Section -Title "Exchange Online — M365 Services" -Icon "&#128231;" -Content $exoContent)
+
+$(New-Section -Title "Monitoring &amp; Notifications" -Icon "&#128276;" -Content $monitoringContent)
 
 </main>
 <footer>Get-TenantOverview.ps1 &nbsp;&bull;&nbsp; $tenantDisplayName &nbsp;&bull;&nbsp; $reportDate</footer>
