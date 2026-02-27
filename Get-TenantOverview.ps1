@@ -12,15 +12,15 @@
 .PARAMETER AdminUPN
     Admin UPN for Exchange Online connection (e.g. "admin@contoso.com").
 .PARAMETER TenantName
-    Friendly name used in the report title (e.g. "Galdax").
+    Friendly name used in the report title (e.g. "Contoso").
 .PARAMETER OutputPath
     Folder where the HTML report is saved. Defaults to C:\Reports\.
 .PARAMETER SkipExchangeOnline
     Skip Exchange Online data collection entirely.
 .EXAMPLE
-    .\Get-TenantOverview.ps1 -TenantId "galdax.se" -AdminUPN "adm.chrroses@galdax.se" -TenantName "Galdax"
+    .\Get-TenantOverview.ps1 -TenantId "contoso.com" -AdminUPN "admin@contoso.com" -TenantName "Contoso"
 .EXAMPLE
-    .\Get-TenantOverview.ps1 -TenantName "Galdax" -SkipExchangeOnline
+    .\Get-TenantOverview.ps1 -TenantName "Contoso" -SkipExchangeOnline
 #>
 
 [CmdletBinding()]
