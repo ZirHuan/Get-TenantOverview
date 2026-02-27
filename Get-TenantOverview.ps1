@@ -39,30 +39,36 @@ $requiredModules = @(
     "Microsoft.Graph.Users",
     "Microsoft.Graph.Groups",
     "Microsoft.Graph.Identity.SignIns",
-    "Microsoft.Graph.ServiceAnnouncements",
     "ExchangeOnlineManagement"
 )
 
 Write-Host "`n[INFO] Checking required modules..." -ForegroundColor Cyan
 foreach ($mod in $requiredModules) {
-    if (-not (Get-Module -ListAvailable -Name $mod)) {
-        $install = Read-Host "  Module '$mod' not found. Install now? (Y/N)"
-        if ($install -match "^[Yy]$") {
-            Install-Module $mod -Scope CurrentUser -Force -ErrorAction Stop
-            Write-Host "  Installed $mod" -ForegroundColor Green
-        } else {
-            Write-Warning "  Skipping $mod — some report sections may be unavailable."
-        }
-    }
+    # Try importing first — module may be installed outside standard paths
     Import-Module $mod -ErrorAction SilentlyContinue
+    if (-not (Get-Module -Name $mod)) {
+        Write-Warning "  Module '$mod' could not be loaded."
+        $install = Read-Host "  Attempt install via PSResourceGet? (Y/N)"
+        if ($install -match "^[Yy]$") {
+            try {
+                Install-PSResource $mod -Scope CurrentUser -TrustRepository -ErrorAction Stop
+                Import-Module $mod -ErrorAction Stop
+                Write-Host "  Installed and loaded $mod" -ForegroundColor Green
+            } catch {
+                Write-Warning "  Could not install $mod — $_"
+                Write-Warning "  Some report sections may be unavailable."
+            }
+        }
+    } else {
+        Write-Host "  OK — $mod" -ForegroundColor Green
+    }
 }
 
 # ── GRAPH CONNECTION ──────────────────────────────────────────────────────────
 $requiredScopes = @(
     "User.Read.All",
     "Directory.Read.All",
-    "Policy.Read.All",
-    "ServiceHealth.Read.All"
+    "Policy.Read.All"
 )
 
 $graphContext = Get-MgContext
@@ -71,7 +77,16 @@ if (-not $graphContext) {
     $connect = Read-Host "  Connect now? (Y/N)"
     if ($connect -match "^[Yy]$") {
         if (-not $TenantId) { $TenantId = Read-Host "  Enter Tenant ID or domain (e.g. contoso.com)" }
-        Connect-MgGraph -Scopes $requiredScopes -TenantId $TenantId -ErrorAction Stop
+        try {
+            # Try standard auth first
+            Connect-MgGraph -Scopes $requiredScopes -TenantId $TenantId -ErrorAction Stop
+        } catch {
+            if ($_ -match "NullReferenceException|RuntimeBroker|window handle") {
+                # WAM broker failure — fall back to non-WAM
+                Write-Warning "  WAM authentication failed. Retrying without WAM..."
+                Connect-MgGraph -Scopes $requiredScopes -TenantId $TenantId -NoWAM -ErrorAction Stop
+            } else { throw }
+        }
         Write-Host "  Connected to Microsoft Graph." -ForegroundColor Green
     } else {
         throw "Microsoft Graph connection is required. Exiting."
@@ -91,10 +106,22 @@ if (-not $SkipExchangeOnline) {
         Write-Host "`n[INFO] Not connected to Exchange Online." -ForegroundColor Yellow
         $connect = Read-Host "  Connect now? (Y/N)"
         if ($connect -match "^[Yy]$") {
-            if (-not $AdminUPN) { $AdminUPN = Read-Host "  Enter admin UPN (e.g. admin@contoso.com)" }
-            Connect-ExchangeOnline -UserPrincipalName $AdminUPN -ShowBanner:$false -ErrorAction Stop
-            Write-Host "  Connected to Exchange Online." -ForegroundColor Green
-            $exoConnected = $true
+            try {
+                # Use Device code flow — avoids WAM NullReferenceException on Windows
+                Write-Host "  Opening device login flow (enter code in browser when prompted)..." -ForegroundColor Cyan
+                Connect-ExchangeOnline -Device -ShowBanner:$false -ErrorAction Stop
+            } catch {
+                Write-Warning "  Device auth failed: $_"
+                Write-Warning "  Skipping Exchange Online — EXO section will be empty in the report."
+            }
+            # Verify connection took effect
+            try {
+                $null = Get-EXOMailbox -ResultSize 1 -ErrorAction Stop
+                $exoConnected = $true
+                Write-Host "  Connected to Exchange Online." -ForegroundColor Green
+            } catch {
+                Write-Warning "  EXO session could not be verified — EXO section may be empty."
+            }
         } else {
             Write-Warning "  Skipping Exchange Online — EXO section will be empty in the report."
         }
@@ -281,14 +308,6 @@ try {
 Write-Host "[INFO] Collecting notification settings..." -ForegroundColor Cyan
 $techNotificationMails = $org.TechnicalNotificationMails
 
-$serviceHealth = $null
-$serviceHealthError = $null
-try {
-    $serviceHealth = Get-MgServiceAnnouncementHealthOverview -ErrorAction Stop |
-        Select-Object Service, Status | Sort-Object Service
-} catch {
-    $serviceHealthError = "Requires 'ServiceHealth.Read.All' scope — reconnect to include it."
-}
 
 # Pre-compute conditional content (if/else can't be used inside here-string subexpressions)
 $roleContent = if ($roleRows.Count -gt 0) { $roleRows | ConvertTo-HtmlTable } else { "<p class='empty'>No role assignments found.</p>" }
@@ -365,13 +384,7 @@ $techMailsHtml = if ($techNotificationMails) {
     "<p class='empty'>No technical notification emails configured.</p>"
 }
 
-$serviceHealthHtml = if ($serviceHealthError) {
-    "<p class='warning'>&#9888; $serviceHealthError</p>"
-} else {
-    $serviceHealth | ConvertTo-HtmlTable
-}
-
-$monitoringContent = "<h3>Technical Notification Emails</h3>$techMailsHtml<h3 style='margin-top:20px'>Service Health</h3>$serviceHealthHtml"
+$monitoringContent = "<h3>Technical Notification Emails</h3>$techMailsHtml"
 
 $html = @"
 <!DOCTYPE html>
